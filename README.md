@@ -92,6 +92,21 @@ systemctl status "$(systemd-escape -p --suffix=mount /media/pi/1234ABCD5678EF90)
 You want `Loaded: loaded (/etc/fstab; generated)` and `Active: active (mounted)`. Then play something in Plex.
 To undo: `sudo cp /etc/fstab.backup /etc/fstab` and reboot.
 
+**Lock the empty folder underneath.** The drive is mounted on top of an ordinary folder on the SD card. If the drive is ever missing, apps write into that folder instead and fill up the SD card. Those files then seem to vanish once the drive is back on top of them.
+Locking the empty folder prevents this. Without the drive, qBittorrent simply won't start and the network share is empty.
+
+```bash
+sudo systemctl stop plexmediaserver
+sudo umount /media/pi/1234ABCD5678EF90
+sudo ls -A /media/pi/1234ABCD5678EF90      # must print nothing (if it lists anything, see "Media drive problems")
+mountpoint -q /media/pi/1234ABCD5678EF90 || sudo chattr +i /media/pi/1234ABCD5678EF90
+sudo mount /media/pi/1234ABCD5678EF90
+sudo systemctl start plexmediaserver
+```
+
+The `mountpoint -q … ||` part only runs the lock while the drive is really unmounted, so it can't touch the drive itself.
+To remove the lock later, unmount the drive and run the same `chattr` command with `-i`.
+
 ## Step 3 – Install Docker
 
 Skip this if `docker compose version` already works.
@@ -285,13 +300,23 @@ If your network uses **IPv6** (`hostname -I` shows a second, long address), the 
 
 ## Backup
 
-Everything lives in `~/homeserver` (NetAlertX's device list is in a Docker volume, but it rebuilds itself):
+The SD card is the part most likely to fail, so keep backups **off** it, for example on the media drive.
+Everything for these apps lives in `~/homeserver`. NetAlertX's device list is in a Docker volume, but it rebuilds itself.
+Plex keeps its library and watch history in `/var/lib/plexmediaserver`.
 
 ```bash
-cd ~ && sudo tar czf homeserver-backup-$(date +%F).tar.gz homeserver
+DRIVE=/media/pi/1234ABCD5678EF90     # your media drive (SHARE_PATH)
+mkdir -p "${DRIVE:?}/Backups"
+sudo tar czf - -C ~ homeserver > "${DRIVE:?}/Backups/homeserver-$(date +%F).tar.gz"
+sudo systemctl stop plexmediaserver
+sudo tar czf - -C /var/lib plexmediaserver > "${DRIVE:?}/Backups/plex-$(date +%F).tar.gz"
+sudo systemctl start plexmediaserver
 ```
 
-The backup contains your passwords and keys, so keep it private and **don't** put it on GitHub.
+`tar` runs with `sudo` so it can read everything, but the backup files themselves are written as your user, so you can still move or delete them over the network share.
+
+The Plex backup can be several GB because of artwork and thumbnails.
+The backups contain your passwords and keys. Everyone with the Samba login can see the drive, so move them somewhere private if that matters, and **don't** put them on GitHub.
 
 ## If something doesn't work
 
@@ -301,8 +326,180 @@ The backup contains your passwords and keys, so keep it private and **don't** pu
 - **Tautulli asks for a password you never set**: that's the temporary login, see step 7.
 - **Ads still appear on some devices**: the browser may use its own *Secure DNS / DNS over HTTPS* (turn it off in its privacy settings), or the router hands out an IPv6 DNS (step 9).
 - **NetAlertX finds no devices**: check `SCAN_SUBNETS`. The interface (`eth0` / `wlan0`) and the network must match the Pi.
-- **The network share or Downloads is empty after a reboot**: the drive wasn't mounted when Docker started. Do step 2, then `docker compose restart samba homepage qbittorrent`.
-- **qBittorrent can't save files**: make sure the `Downloads` folder exists and belongs to your user (step 5).
+- **The media drive isn't mounted, the share is empty, qBittorrent won't start, or downloads "vanished"**: see [Media drive problems](#media-drive-problems).
+- **"Permission denied" when moving or deleting files in the network share**, or **qBittorrent can't save files**: see [Permission denied on the drive](#permission-denied-on-the-drive).
 - **CPU temperature stays empty on the dashboard**: some setups don't expose it to containers. It's harmless.
 - **"Permission denied" when editing files in `homepage/config`**: use `sudo nano`.
 - **An app keeps restarting**: `docker compose logs --tail 100 APPNAME` usually says why.
+
+---
+
+## Media drive problems
+
+The commands in this section use two values. Set them first, in the same terminal:
+
+```bash
+DRIVE=/media/pi/1234ABCD5678EF90     # where the drive is mounted (your SHARE_PATH)
+UUID=1234ABCD5678EF90                # the drive's UUID, from lsblk -f
+cd ~/homeserver
+```
+
+If you open a new terminal, set them again. When they're missing, the commands stop with *parameter null or not set* instead of doing something wrong.
+
+### 1. Find out why the drive didn't mount
+
+```bash
+findmnt "${DRIVE:?}" || echo "NOT MOUNTED"
+lsblk -f
+sudo dmesg | grep -i -E "ntfs3|usb|sd[a-z]" | tail -20
+journalctl -b -u "$(systemd-escape -p --suffix=mount "${DRIVE:?}")" --no-pager | tail -10
+vcgencmd get_throttled
+```
+
+| What you see | What it means | Fix |
+|---|---|---|
+| `volume is dirty and "force" flag is not set`. The desktop says *wrong fs type, bad option, bad superblock*. | The drive wasn't disconnected cleanly (power cut, unplugged, crash) | [A](#a-clear-the-dirty-mark) |
+| The drive is missing from `lsblk`, or the log says *Timed out waiting for device* | The drive wasn't detected, or was too slow to start | [B](#b-drive-not-found-or-too-slow) |
+| `throttled=` shows anything other than `0x0` | The Pi doesn't get enough power, which can make USB drives drop out | [B](#b-drive-not-found-or-too-slow) |
+| `$Volume is corrupted`, I/O errors, or `ntfsfix` can't fix the volume | Real damage on the drive | [C](#c-real-errors-check-the-drive-on-windows) |
+
+### A. Clear the "dirty" mark
+
+This is the most common case. Linux won't write to an NTFS drive that wasn't closed properly until the mark is cleared. Your files are not lost.
+
+```bash
+sudo systemctl stop plexmediaserver
+docker compose stop qbittorrent samba homepage
+sudo apt install -y ntfs-3g                      # provides ntfsfix
+sudo ntfsfix -d "/dev/disk/by-uuid/${UUID:?}"    # must end with "processed successfully"
+sudo mount "${DRIVE:?}" && findmnt "${DRIVE:?}"
+```
+
+`findmnt` should show the drive with `ntfs3`. Continue with [After the drive is back](#after-the-drive-is-back).
+`ntfsfix` only clears the mark and fixes small problems. If it says it can't fix the volume, or this keeps happening, check the drive on Windows ([C](#c-real-errors-check-the-drive-on-windows)).
+For an **ext4** drive, the equivalent is `sudo fsck -f "/dev/disk/by-uuid/${UUID:?}"` while it's unmounted.
+
+### B. Drive not found or too slow
+
+1. **Power:** `vcgencmd get_throttled` must say `throttled=0x0`. If it doesn't, use the official Raspberry Pi power supply, and give a USB hard drive its own power (a powered USB hub or the drive's own adapter).
+2. **Reconnect:** unplug the drive, plug it back in, wait about 10 seconds and run `lsblk -f`. Once it's listed, run `sudo mount "${DRIVE:?}"`.
+3. **Too slow at boot:** if the drive works once it's up but misses the start, give it 90 seconds instead of 30:
+   ```bash
+   sudo cp /etc/fstab /etc/fstab.backup
+   sudo sed -i 's/x-systemd.device-timeout=30s/x-systemd.device-timeout=90s/' /etc/fstab
+   sudo systemctl daemon-reload
+   ```
+
+Then continue with [After the drive is back](#after-the-drive-is-back).
+
+### C. Real errors: check the drive on Windows
+
+Linux can't fully check or repair NTFS. Connect the drive to a Windows PC and run `chkdsk` (see [Using the drive on another computer](#using-the-drive-on-another-computer)), then bring it back to the Pi.
+
+### After the drive is back
+
+```bash
+docker compose up -d                                 # starts anything that refused to start without the drive
+docker compose restart samba homepage qbittorrent    # so they see the drive, not the empty folder
+sudo systemctl restart plexmediaserver
+```
+
+If some films show as unavailable in Plex, run *Scan Library Files* once. In qBittorrent, *Force recheck* any torrents that show errors.
+
+### Files saved to the SD card while the drive was missing
+
+This can only happen if the folder under the drive isn't locked (step 2). Signs: downloads or copied files "vanish" once the drive is back, or the SD card is suddenly full (`df -h /`).
+The files are still on the SD card, hidden under the drive.
+
+1. **Look underneath.** Stop the apps and unmount the drive:
+   ```bash
+   docker compose stop qbittorrent samba homepage
+   sudo systemctl stop plexmediaserver
+   sudo umount "${DRIVE:?}"
+   sudo ls -lA "${DRIVE:?}"; sudo du -sh "${DRIVE:?}"
+   ```
+   This shows what's hidden on the SD card and how big it is. **Stop here** if `umount` says *target is busy*, or if you see your real folders (Movies, Music, …). That means the drive is still mounted.
+2. **Move it aside and lock the folder.** This is instant, because it stays on the SD card:
+   ```bash
+   mountpoint -q "${DRIVE:?}" || { sudo mkdir -p ~/rescued && sudo find "${DRIVE:?}" -mindepth 1 -maxdepth 1 -exec mv -t ~/rescued {} + ; }
+   mountpoint -q "${DRIVE:?}" || sudo chattr +i "${DRIVE:?}"
+   ```
+3. **Mount the drive and copy the files onto it.** They go to the same place on the drive (for example `Downloads`) and belong to your user:
+   ```bash
+   sudo mount "${DRIVE:?}" && findmnt "${DRIVE:?}"
+   sudo apt install -y rsync
+   sudo rsync -rt --chown="$(id -un):$(id -gn)" --remove-source-files --info=progress2 ~/rescued/ "${DRIVE:?}/"
+   sudo find ~/rescued -depth -type d -empty -delete
+   ls ~/rescued 2>/dev/null || echo "all moved"
+   ```
+   Each file is removed from the SD card as soon as it's copied. If the connection drops, run the `rsync` line again.
+4. **Start everything** with [After the drive is back](#after-the-drive-is-back), then check that `df -h /` shows the space free again.
+
+### Permission denied on the drive
+
+The Linux NTFS driver remembers which Linux user created each file. Anything a `sudo` command created on the drive belongs to **root**, but Samba and qBittorrent work as your user. Give those files back:
+
+```bash
+sudo find "${DRIVE:?}" -user root -exec chown "$(id -un):$(id -gn)" {} +
+sudo find "${DRIVE:?}" -user root | head          # should print nothing
+```
+
+The first line can take a minute or two, because it scans the whole drive. The change is saved on the drive, so it stays after a reboot.
+
+---
+
+## Using the drive on another computer
+
+The media drive is a normal NTFS disk, so you can plug it into another computer if the Pi breaks.
+
+**Before unplugging it from the Pi:** if the Pi still runs, shut it down with `sudo shutdown now` and wait until the green light stops blinking. If the Pi is dead, just unplug the drive. It will probably be marked "dirty", and the steps below deal with that.
+
+### Windows (easiest: NTFS is Windows' own format)
+1. Plug the drive in. If Windows offers to **Scan and fix** it, accept.
+2. For a full check, or if it won't open: open *Command Prompt* as administrator and run `chkdsk E: /f`, using the drive's letter instead of `E:`.
+3. Movies, Music and Downloads are ordinary folders. Windows ignores the Linux owner information the Pi stores.
+4. Before unplugging, **Eject** the drive (*Safely Remove Hardware*). Don't leave it plugged in while Windows shuts down. With *Fast Startup* on, Windows can leave the drive half-closed, and the Pi will refuse to mount it.
+
+### Mac
+macOS can read NTFS but not write to it. You can copy files off, but you can't add or change anything without an extra NTFS driver. Eject the drive before unplugging.
+
+### Another Linux computer or a new Pi
+
+```bash
+lsblk -f                                     # find the drive (FSTYPE ntfs) and its UUID
+sudo mkdir -p /mnt/media
+sudo mount -t ntfs3 -o ro,uid=$(id -u),gid=$(id -g) /dev/disk/by-uuid/1234ABCD5678EF90 /mnt/media
+```
+
+`ro` mounts it read-only. That works even when the drive is marked dirty, and it can't harm it.
+To write to it: `sudo umount /mnt/media`, then `sudo ntfsfix -d /dev/disk/by-uuid/1234ABCD5678EF90`, and mount it again without `ro,`.
+On older Linux without `ntfs3`, install `ntfs-3g` and use `-t ntfs-3g`. Run `sudo umount /mnt/media` before unplugging.
+
+### Watching your films meanwhile
+Install Plex Media Server on that computer and add the Movies and Music folders as libraries. Plex builds the library from scratch. Your watch history stays in the Pi's Plex data and in your [Plex backup](#backup).
+
+### Putting the drive back on the Pi
+Eject or unmount it on the other computer, plug it into the Pi and start the Pi. The drive keeps the same UUID, so it mounts by itself. If it doesn't, see [Media drive problems](#media-drive-problems).
+
+---
+
+## Rebuilding on a new SD card or a new Pi
+
+You need the media drive, this repository and, ideally, the backups from [Backup](#backup).
+
+1. **Install 64-bit Raspberry Pi OS with the same username as before.** That keeps the drive's path (`/media/<user>/…`) the same, so Plex and `SHARE_PATH` don't change. Then install Plex Media Server.
+2. **New Pi?** Update the address reservation in your router to the new Pi, so it gets the same IP. Pi-hole, the links and `.env` all depend on it.
+3. **Mount the drive:** do steps 1–3 of this README with the **same UUID and path** in `/etc/fstab`, including the lock.
+4. **Restore the apps** (Docker is installed in step 3):
+   ```bash
+   sudo tar xzf /media/<user>/<drive>/Backups/homeserver-DATE.tar.gz -C ~
+   cd ~/homeserver && docker compose up -d
+   ```
+   Without a backup: clone the repository (step 4), create `.env` again (step 5) and redo step 7.
+5. **Restore Plex** (if you have a Plex backup). Your libraries, watch history and settings come back, because the media is at the same path:
+   ```bash
+   sudo systemctl stop plexmediaserver
+   sudo tar xzf /media/<user>/<drive>/Backups/plex-DATE.tar.gz -C /var/lib
+   sudo chown -R plex:plex /var/lib/plexmediaserver
+   sudo systemctl start plexmediaserver
+   ```
